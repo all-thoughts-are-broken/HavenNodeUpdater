@@ -69,6 +69,13 @@ jobs:
                     release_exists=true
                   fi
 
+                  draft_release_json="$(gh api "repos/$GH_REPO/releases" --paginate \
+                    --jq ".[] | select(.tag_name == \"$TAG\" and .draft == true)")"
+                  if [[ -n "$draft_release_json" ]]; then
+                    echo "Inconsistent state for $TAG: an unpublished draft Release exists." >&2
+                    exit 1
+                  fi
+
                   if [[ "$tag_exists" == false && "$release_exists" == false ]]; then
                     echo 'changed=true' >> "$GITHUB_OUTPUT"
                     exit 0
@@ -135,6 +142,12 @@ jobs:
                     echo "Release $TAG appeared after the initial check; refusing to overwrite it." >&2
                     exit 1
                   fi
+                  draft_count="$(gh api "repos/$GH_REPO/releases" --paginate \
+                    --jq "[.[] | select(.tag_name == \"$TAG\" and .draft == true)] | length")"
+                  if [[ "$draft_count" != "0" ]]; then
+                    echo "A draft Release for $TAG already exists; refusing to publish." >&2
+                    exit 1
+                  fi
 
             - name: Build env.json
               run: npm run build
@@ -167,19 +180,29 @@ jobs:
                     "Source commit: $GITHUB_SHA" \
                     "Workflow run: $run_url" > release-notes.txt
 
-                  gh release create "$TAG" dist/env.json \
-                    --draft \
-                    --target "$GITHUB_SHA" \
-                    --title "$TAG" \
-                    --notes-file release-notes.txt
-
-                  release_id="$(gh api "repos/$GH_REPO/releases" --paginate \
-                    --jq ".[] | select(.tag_name == \"$TAG\" and .draft == true) | .id" | head -n 1)"
-                  if [[ -z "$release_id" ]]; then
-                    echo "Draft Release $TAG was created but could not be found." >&2
+                  release_id="$(gh api --method POST "repos/$GH_REPO/releases" \
+                    -f tag_name="$TAG" \
+                    -f target_commitish="$GITHUB_SHA" \
+                    -f name="$TAG" \
+                    -f body="$(cat release-notes.txt)" \
+                    -F draft=true \
+                    -F prerelease=false \
+                    --jq '.id')"
+                  if [[ -z "$release_id" || "$release_id" == "null" ]]; then
+                    echo "Release creation for $TAG did not return an id." >&2
                     exit 1
                   fi
                   printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
+
+                  asset_state="$(gh api --method POST \
+                    "repos/$GH_REPO/releases/$release_id/assets?name=env.json" \
+                    -H "Content-Type: application/octet-stream" \
+                    --input dist/env.json \
+                    --jq '.state')"
+                  if [[ "$asset_state" != "uploaded" ]]; then
+                    echo "Asset upload did not reach the uploaded state: $asset_state" >&2
+                    exit 1
+                  fi
 
             - name: Verify uploaded asset
               shell: bash
@@ -208,3 +231,14 @@ jobs:
                     -F draft=false \
                     -F prerelease=false \
                     -f make_latest=true >/dev/null
+
+            - name: Remove leftover draft on failure
+              if: failure() && steps.draft.outputs.release_id
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  release_id="${{ steps.draft.outputs.release_id }}"
+                  is_draft="$(gh api "repos/$GH_REPO/releases/$release_id" --jq '.draft')"
+                  if [[ "$is_draft" == "true" ]]; then
+                    gh api --method DELETE "repos/$GH_REPO/releases/$release_id"
+                  fi
