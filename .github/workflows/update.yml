@@ -194,11 +194,12 @@ jobs:
                   fi
                   printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
 
-                  asset_state="$(gh api --method POST \
-                    "repos/$GH_REPO/releases/$release_id/assets?name=env.json" \
+                  upload_response="$(curl --fail-with-body --silent --show-error -X POST \
+                    -H "Authorization: Bearer $GH_TOKEN" \
                     -H "Content-Type: application/octet-stream" \
-                    --input dist/env.json \
-                    --jq '.state')"
+                    --data-binary @dist/env.json \
+                    "https://uploads.github.com/repos/$GH_REPO/releases/$release_id/assets?name=env.json")"
+                  asset_state="$(printf '%s' "$upload_response" | jq -r '.state // empty')"
                   if [[ "$asset_state" != "uploaded" ]]; then
                     echo "Asset upload did not reach the uploaded state: $asset_state" >&2
                     exit 1
