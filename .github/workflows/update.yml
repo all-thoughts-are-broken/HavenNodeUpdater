@@ -167,14 +167,18 @@ jobs:
                     "Source commit: $GITHUB_SHA" \
                     "Workflow run: $run_url" > release-notes.txt
 
-                  gh release create "$TAG" \
+                  gh release create "$TAG" dist/env.json \
                     --draft \
                     --target "$GITHUB_SHA" \
                     --title "$TAG" \
                     --notes-file release-notes.txt
-                  gh release upload "$TAG" dist/env.json
 
-                  release_id="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.id')"
+                  release_id="$(gh api "repos/$GH_REPO/releases" --paginate \
+                    --jq ".[] | select(.tag_name == \"$TAG\" and .draft == true) | .id" | head -n 1)"
+                  if [[ -z "$release_id" ]]; then
+                    echo "Draft Release $TAG was created but could not be found." >&2
+                    exit 1
+                  fi
                   printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
 
             - name: Verify uploaded asset
@@ -189,7 +193,10 @@ jobs:
                   fi
 
                   mkdir -p verify
-                  gh release download "$TAG" --pattern env.json --dir verify
+                  asset_id="$(gh api "repos/$GH_REPO/releases/${{ steps.draft.outputs.release_id }}" \
+                    --jq '.assets[] | select(.name == "env.json") | .id')"
+                  gh api -H 'Accept: application/octet-stream' \
+                    "repos/$GH_REPO/releases/assets/$asset_id" > verify/env.json
                   cmp --silent dist/env.json verify/env.json
                   printf '%s  %s\n' "$(sha256sum dist/env.json | cut -d ' ' -f 1)" verify/env.json | sha256sum --check --strict
 
