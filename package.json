@@ -1,0 +1,36 @@
+{
+	"name": "haven-node-updater",
+	"version": "1.0.0",
+	"description": "Downloads Haven hot patches and extracts their embedded build environment.",
+	"private": true,
+	"type": "module",
+	"main": "./src/index.js",
+	"scripts": {
+		"build": "node ./src/index.js",
+		"start": "npm run build",
+		"check": "node --check ./src/EnvExtractor.js && node --check ./src/HavenNodeUpdater.js && node --check ./src/index.js",
+		"check-version": "node ./src/index.js --check-version",
+		"test": "node --test",
+		"format": "prettier --write \"src/**/*.js\" \"test/**/*.test.js\" \".github/workflows/**/*.yml\" \"README*.md\" package.json",
+		"format:check": "prettier --check \"src/**/*.js\" \"test/**/*.test.js\" \".github/workflows/**/*.yml\" \"README*.md\" package.json"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/all-thoughts-are-broken/HavenNodeUpdater.git"
+	},
+	"author": "HavenNodeUpdater contributors",
+	"license": "ISC",
+	"engines": {
+		"node": "^22.18.0 || >=24.11.0"
+	},
+	"dependencies": {
+		"@babel/parser": "^8.0.4",
+		"@babel/traverse": "^8.0.4",
+		"@babel/types": "^8.0.4",
+		"adm-zip": "^0.6.0"
+	},
+	"devDependencies": {
+		"@types/node": "^26.2.0",
+		"prettier": "^3.9.6"
+	}
+}

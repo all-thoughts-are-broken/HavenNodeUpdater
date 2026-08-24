@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Generated output and working data
+dist/
+temp/
+staging/
+.stage/
+*.enc
+*.zip
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+
+# Logs and process state
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.pid
+*.pid.lock
+
+# Test and coverage output
+coverage/
+.nyc_output/
+
+# IDE and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Tool caches and local agent state
+.cache/
+.zcode/
+.eslintcache

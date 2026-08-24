@@ -1,0 +1,268 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import AdmZip from 'adm-zip'
+
+const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 10 * 60_000
+const DEFAULT_RETRIES = 2
+const DEFAULT_RETRY_DELAY_MS = 250
+
+function sleep(milliseconds) {
+	return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+function isRetryableError(error) {
+	for (let current = error; current; current = current.cause) {
+		if (current.retryable !== undefined) return current.retryable
+		if (
+			current.name === 'TimeoutError' ||
+			current.name === 'AbortError' ||
+			current instanceof TypeError ||
+			[
+				'ECONNRESET',
+				'ETIMEDOUT',
+				'EAI_AGAIN',
+				'ENOTFOUND',
+				'ECONNREFUSED'
+			].includes(current.code) ||
+			current.code?.startsWith('UND_ERR_')
+		) {
+			return true
+		}
+	}
+	return false
+}
+
+export function validateApiUrl(value) {
+	let url
+	try {
+		url = new URL(value)
+	} catch (error) {
+		throw new Error(`Invalid HAVEN_API_URL: ${value}`, { cause: error })
+	}
+
+	if (!['http:', 'https:'].includes(url.protocol)) {
+		throw new Error('HAVEN_API_URL must use http or https')
+	}
+	if (url.username || url.password || url.search || url.hash) {
+		throw new Error('HAVEN_API_URL must not contain credentials, query, or fragment')
+	}
+
+	url.pathname = `${url.pathname.replace(/\/+$/, '')}/`
+	return url
+}
+
+export function validateVersion(value) {
+	if (typeof value !== 'string' || value.length === 0 || value.length > 128) {
+		throw new Error(
+			'Upstream version must be a non-empty string of at most 128 characters'
+		)
+	}
+	if (!/^[0-9A-Za-z][0-9A-Za-z._-]*$/.test(value)) {
+		throw new Error(`Invalid upstream version: ${JSON.stringify(value)}`)
+	}
+	if (
+		value.endsWith('.') ||
+		value.endsWith('-') ||
+		value.includes('..') ||
+		value.includes('@{') ||
+		value.endsWith('.lock')
+	) {
+		throw new Error(`Upstream version is not safe for paths and tags: ${value}`)
+	}
+	return value
+}
+
+export class HavenNodeUpdater {
+	constructor(apiUrl, options = {}) {
+		this.apiUrl = validateApiUrl(apiUrl)
+		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+		this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS
+		this.retries = options.retries ?? DEFAULT_RETRIES
+		this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS
+	}
+
+	buildUrl(endpoint, searchParams = {}) {
+		const relativeEndpoint = endpoint.replace(/^\/+/, '')
+		const url = new URL(relativeEndpoint, this.apiUrl)
+		for (const [key, value] of Object.entries(searchParams)) {
+			url.searchParams.set(key, value)
+		}
+		return url
+	}
+
+	async fetchWithRetry(url, options = {}) {
+		const timeoutMs = options.timeoutMs ?? this.timeoutMs
+		const retries = options.retries ?? this.retries
+		let lastError
+
+		for (let attempt = 0; attempt <= retries; attempt += 1) {
+			try {
+				const response = await fetch(url, {
+					signal: AbortSignal.timeout(timeoutMs),
+					headers: { accept: options.accept ?? '*/*' }
+				})
+				if (!response.ok) {
+					const error = new Error(
+						`HTTP ${response.status} ${response.statusText} for ${url}`
+					)
+					error.retryable =
+						response.status === 408 ||
+						response.status === 429 ||
+						response.status >= 500
+					throw error
+				}
+				return response
+			} catch (error) {
+				lastError = error
+				if (!isRetryableError(error) || attempt === retries) break
+				await sleep(this.retryDelayMs * 2 ** attempt)
+			}
+		}
+
+		throw new Error(`Request failed after ${retries + 1} attempt(s): ${url}`, {
+			cause: lastError
+		})
+	}
+
+	async fetchJson(endpoint, requiredFields = []) {
+		const url = this.buildUrl(endpoint)
+		try {
+			const response = await this.fetchWithRetry(url, {
+				accept: 'application/json'
+			})
+			const data = await response.json()
+			if (!data || typeof data !== 'object' || Array.isArray(data)) {
+				throw new Error('Response body is not a JSON object')
+			}
+			for (const field of requiredFields) {
+				if (!Object.hasOwn(data, field)) {
+					throw new Error(`Required field "${field}" not found in response`)
+				}
+			}
+			return data
+		} catch (error) {
+			throw new Error(`Failed to fetch JSON from ${url}`, { cause: error })
+		}
+	}
+
+	async getLatestVersion() {
+		try {
+			const data = await this.fetchJson('static/jmapp3apk/version.json', [
+				'version'
+			])
+			return validateVersion(data.version)
+		} catch (error) {
+			throw new Error('Failed to get latest version', { cause: error })
+		}
+	}
+
+	async getEncryptKey() {
+		try {
+			const data = await this.fetchJson('static/jmapp3apk/encrypt_key.json', [
+				'keyHex',
+				'ivHex'
+			])
+			if (
+				typeof data.keyHex !== 'string' ||
+				!/^[0-9a-fA-F]{64}$/.test(data.keyHex)
+			) {
+				throw new Error(
+					'AES-256-CBC keyHex must contain exactly 64 hexadecimal characters'
+				)
+			}
+			if (typeof data.ivHex !== 'string' || !/^[0-9a-fA-F]{32}$/.test(data.ivHex)) {
+				throw new Error(
+					'AES-256-CBC ivHex must contain exactly 32 hexadecimal characters'
+				)
+			}
+			return { key: data.keyHex, iv: data.ivHex }
+		} catch (error) {
+			throw new Error('Failed to get encryption key', { cause: error })
+		}
+	}
+
+	async downloadHotPatch(version, outputPath) {
+		validateVersion(version)
+		const url = this.buildUrl('static/jmapp3apk/build.enc', { v: version })
+		const temporaryPath = `${outputPath}.part`
+		await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
+		let lastError
+
+		for (let attempt = 0; attempt <= this.retries; attempt += 1) {
+			try {
+				const response = await this.fetchWithRetry(url, {
+					timeoutMs: this.downloadTimeoutMs,
+					retries: 0
+				})
+				if (!response.body) throw new Error('Download response has no body')
+				await pipeline(
+					Readable.fromWeb(response.body),
+					fs.createWriteStream(temporaryPath, { flags: 'wx' })
+				)
+				const stats = await fs.promises.stat(temporaryPath)
+				if (stats.size === 0) throw new Error('Downloaded hot patch is empty')
+				await fs.promises.rename(temporaryPath, outputPath)
+				return
+			} catch (error) {
+				lastError = error
+				await fs.promises.rm(temporaryPath, { force: true }).catch(() => {})
+				if (!isRetryableError(error) || attempt === this.retries) break
+				await sleep(this.retryDelayMs * 2 ** attempt)
+			}
+		}
+
+		throw new Error(`Failed to download hot patch ${version}`, { cause: lastError })
+	}
+
+	async decryptHotPatch(inputPath, outputPath) {
+		try {
+			const { key, iv } = await this.getEncryptKey()
+			const encryptedData = await fs.promises.readFile(inputPath)
+			const decipher = crypto.createDecipheriv(
+				'aes-256-cbc',
+				Buffer.from(key, 'hex'),
+				Buffer.from(iv, 'hex')
+			)
+			const decrypted = Buffer.concat([
+				decipher.update(encryptedData),
+				decipher.final()
+			])
+			if (!decrypted.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
+				throw new Error('Decrypted data does not have a ZIP file signature')
+			}
+			await fs.promises.writeFile(outputPath, decrypted, { flag: 'wx' })
+		} catch (error) {
+			throw new Error(`Failed to decrypt hot patch ${inputPath}`, { cause: error })
+		}
+	}
+
+	unzip(inputPath, outputPath) {
+		try {
+			const zip = new AdmZip(inputPath)
+			const entries = zip.getEntries()
+			if (entries.length === 0) throw new Error('ZIP archive is empty')
+			for (const entry of entries) {
+				const name = entry.entryName.replace(/\\/g, '/')
+				if (
+					name.startsWith('/') ||
+					/^[A-Za-z]:/.test(name) ||
+					name.split('/').includes('..')
+				) {
+					throw new Error(`Unsafe ZIP entry: ${entry.entryName}`)
+				}
+			}
+			fs.mkdirSync(outputPath, { recursive: true })
+			zip.extractAllTo(outputPath, true)
+			const manifestPath = path.join(outputPath, 'build', 'asset-manifest.json')
+			if (!fs.statSync(manifestPath).isFile()) {
+				throw new Error('ZIP does not contain build/asset-manifest.json')
+			}
+		} catch (error) {
+			throw new Error(`Failed to extract hot patch ${inputPath}`, { cause: error })
+		}
+	}
+}
