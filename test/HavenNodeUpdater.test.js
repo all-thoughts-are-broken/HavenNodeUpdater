@@ -69,11 +69,57 @@ test('fetchWithRetry retries retryable failures and returns success', async (t) 
 
 	const updater = new HavenNodeUpdater('https://example.com', {
 		timeoutMs: 1_000,
-		retries: 1
+		retries: 1,
+		retryDelayMs: 0
 	})
 	const response = await updater.fetchWithRetry(updater.buildUrl('status'))
 	assert.equal(await response.text(), 'ok')
 	assert.equal(calls, 2)
+})
+
+test('fetchWithRetry rides out a burst of gateway errors', async (t) => {
+	let calls = 0
+	t.mock.method(globalThis, 'fetch', async () => {
+		calls += 1
+		if (calls <= 3)
+			return new Response('error code: 502', {
+				status: 502,
+				statusText: 'Bad Gateway'
+			})
+		return new Response('{"version":"2.1.15"}', {
+			headers: { 'content-type': 'application/json' }
+		})
+	})
+
+	const updater = new HavenNodeUpdater('https://example.com', { retryDelayMs: 0 })
+	const data = await updater.fetchJson('static/jmapp3apk/version.json', ['version'])
+	assert.equal(data.version, '2.1.15')
+	assert.equal(calls, 4)
+})
+
+test('fetchWithRetry honours Retry-After on rate limiting', async (t) => {
+	let calls = 0
+	const fetchMock = t.mock.method(globalThis, 'fetch', async () => {
+		calls += 1
+		if (calls === 1)
+			return new Response('', {
+				status: 429,
+				statusText: 'Too Many Requests',
+				headers: { 'retry-after': '0.01' }
+			})
+		return new Response('ok')
+	})
+
+	const updater = new HavenNodeUpdater('https://example.com', {
+		retries: 1,
+		retryDelayMs: 60_000
+	})
+	const startedAt = Date.now()
+	const response = await updater.fetchWithRetry(updater.buildUrl('status'))
+	assert.equal(await response.text(), 'ok')
+	assert.equal(calls, 2)
+	assert.ok(Date.now() - startedAt < 5_000, 'Retry-After must override the backoff')
+	assert.equal(fetchMock.mock.callCount(), 2)
 })
 
 test('fetchWithRetry does not retry non-retryable HTTP failures', async (t) => {

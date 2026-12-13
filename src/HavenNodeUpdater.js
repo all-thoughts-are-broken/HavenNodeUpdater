@@ -7,11 +7,20 @@ import AdmZip from 'adm-zip'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 10 * 60_000
-const DEFAULT_RETRIES = 2
-const DEFAULT_RETRY_DELAY_MS = 250
+const DEFAULT_RETRIES = 4
+const DEFAULT_RETRY_DELAY_MS = 1_000
+const MAX_RETRY_DELAY_MS = 15_000
+const RETRY_JITTER_MS = 250
 
 function sleep(milliseconds) {
 	return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+function backoffDelay(baseDelayMs, attempt) {
+	const exponential = Math.min(baseDelayMs * 2 ** attempt, MAX_RETRY_DELAY_MS)
+	return (
+		exponential + Math.floor(Math.random() * Math.min(exponential, RETRY_JITTER_MS))
+	)
 }
 
 function isRetryableError(error) {
@@ -113,13 +122,22 @@ export class HavenNodeUpdater {
 						response.status === 408 ||
 						response.status === 429 ||
 						response.status >= 500
+					const retryAfterSeconds = Number(response.headers.get('retry-after'))
+					if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+						error.retryAfterMs = Math.min(
+							retryAfterSeconds * 1_000,
+							MAX_RETRY_DELAY_MS
+						)
+					}
 					throw error
 				}
 				return response
 			} catch (error) {
 				lastError = error
 				if (!isRetryableError(error) || attempt === retries) break
-				await sleep(this.retryDelayMs * 2 ** attempt)
+				await sleep(
+					error.retryAfterMs ?? backoffDelay(this.retryDelayMs, attempt)
+				)
 			}
 		}
 
@@ -211,7 +229,9 @@ export class HavenNodeUpdater {
 				lastError = error
 				await fs.promises.rm(temporaryPath, { force: true }).catch(() => {})
 				if (!isRetryableError(error) || attempt === this.retries) break
-				await sleep(this.retryDelayMs * 2 ** attempt)
+				await sleep(
+					error.retryAfterMs ?? backoffDelay(this.retryDelayMs, attempt)
+				)
 			}
 		}
 
