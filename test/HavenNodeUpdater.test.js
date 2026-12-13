@@ -9,6 +9,9 @@ import {
 	validateVersion
 } from '../src/HavenNodeUpdater.js'
 
+// Hot patches are AES-CBC ciphertext, so test payloads stay block aligned.
+const PAYLOAD = '0123456789abcdef0123456789abcdef'
+
 test('validateApiUrl normalizes valid HTTP URLs', () => {
 	assert.equal(
 		validateApiUrl('https://example.com/api').href,
@@ -122,6 +125,26 @@ test('fetchWithRetry honours Retry-After on rate limiting', async (t) => {
 	assert.equal(fetchMock.mock.callCount(), 2)
 })
 
+test('fetchJson retries a malformed body and then succeeds', async (t) => {
+	let calls = 0
+	t.mock.method(globalThis, 'fetch', async () => {
+		calls += 1
+		if (calls === 1) {
+			// what the CDN serves when its own gateway hiccups
+			return new Response('<html>error code: 502</html>', {
+				headers: { 'content-type': 'application/json' }
+			})
+		}
+		if (calls === 2) return new Response('{"unexpected":true}')
+		return new Response('{"version":"2.1.15"}')
+	})
+
+	const updater = new HavenNodeUpdater('https://example.com', { retryDelayMs: 0 })
+	const data = await updater.fetchJson('static/jmapp3apk/version.json', ['version'])
+	assert.equal(data.version, '2.1.15')
+	assert.equal(calls, 3)
+})
+
 test('fetchWithRetry does not retry non-retryable HTTP failures', async (t) => {
 	const fetchMock = t.mock.method(
 		globalThis,
@@ -162,7 +185,7 @@ test('downloadHotPatch cleans a failed body and retries the complete download', 
 			)
 		}
 		await assert.rejects(fs.promises.access(`${outputPath}.part`))
-		return new Response('complete download')
+		return new Response(PAYLOAD)
 	})
 
 	const updater = new HavenNodeUpdater('https://example.com', {
@@ -173,7 +196,33 @@ test('downloadHotPatch cleans a failed body and retries the complete download', 
 	await updater.downloadHotPatch('2.0.33', outputPath)
 
 	assert.equal(calls, 2)
-	assert.equal(await fs.promises.readFile(outputPath, 'utf8'), 'complete download')
+	assert.equal(await fs.promises.readFile(outputPath, 'utf8'), PAYLOAD)
+	await assert.rejects(fs.promises.access(`${outputPath}.part`))
+})
+
+test('downloadHotPatch retries a body shorter than content-length', async (t) => {
+	const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'haven-download-'))
+	t.after(() => fs.promises.rm(directory, { recursive: true, force: true }))
+	const outputPath = path.join(directory, 'build.enc')
+	let calls = 0
+	t.mock.method(globalThis, 'fetch', async () => {
+		calls += 1
+		if (calls === 1) {
+			return new Response(PAYLOAD.slice(0, 16), {
+				headers: { 'content-length': '32' }
+			})
+		}
+		return new Response(PAYLOAD, { headers: { 'content-length': '32' } })
+	})
+
+	const updater = new HavenNodeUpdater('https://example.com', {
+		retries: 1,
+		retryDelayMs: 0
+	})
+	await updater.downloadHotPatch('2.0.33', outputPath)
+
+	assert.equal(calls, 2)
+	assert.equal(await fs.promises.readFile(outputPath, 'utf8'), PAYLOAD)
 	await assert.rejects(fs.promises.access(`${outputPath}.part`))
 })
 

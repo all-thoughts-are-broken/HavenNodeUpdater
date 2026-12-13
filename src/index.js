@@ -26,6 +26,46 @@ export function createEnvDocument(version, env) {
 	}
 }
 
+const STAGING_ATTEMPTS = 2
+
+function delay(milliseconds) {
+	return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+// A download can arrive intact at the HTTP level yet be unusable (this CDN
+// streams without content-length, so a cut-off body only shows up when
+// decryption fails). Re-fetch the whole payload once before giving up.
+export async function stageHotPatch(updater, version, stagingPath, attempts) {
+	const maxAttempts = attempts ?? STAGING_ATTEMPTS
+	const encryptedPath = path.join(stagingPath, `${version}.enc`)
+	const zipPath = path.join(stagingPath, `${version}.zip`)
+	const extractedPath = path.join(stagingPath, 'extracted')
+	let lastError
+
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		try {
+			await updater.downloadHotPatch(version, encryptedPath)
+			await updater.decryptHotPatch(encryptedPath, zipPath)
+			updater.unzip(zipPath, extractedPath)
+			return extractedPath
+		} catch (error) {
+			lastError = error
+			await Promise.all([
+				fs.promises.rm(encryptedPath, { force: true }),
+				fs.promises.rm(zipPath, { force: true }),
+				fs.promises.rm(extractedPath, { recursive: true, force: true })
+			])
+			if (attempt === maxAttempts) break
+			console.error(
+				`Staging attempt ${attempt}/${maxAttempts} failed, retrying: ${error.message}`
+			)
+			await delay(1_000)
+		}
+	}
+
+	throw new Error(`Failed to stage hot patch ${version}`, { cause: lastError })
+}
+
 async function writeEnvOutput(outputPath, version, env) {
 	const document = createEnvDocument(version, env)
 	const temporaryPath = path.join(
@@ -64,13 +104,7 @@ export async function main(args = process.argv.slice(2)) {
 	await fs.promises.mkdir(tempRoot, { recursive: true })
 	const stagingPath = await fs.promises.mkdtemp(path.join(tempRoot, '.haven-update-'))
 	try {
-		const encryptedPath = path.join(stagingPath, `${version}.enc`)
-		const zipPath = path.join(stagingPath, `${version}.zip`)
-		const extractedPath = path.join(stagingPath, 'extracted')
-		await updater.downloadHotPatch(version, encryptedPath)
-		await updater.decryptHotPatch(encryptedPath, zipPath)
-		updater.unzip(zipPath, extractedPath)
-
+		const extractedPath = await stageHotPatch(updater, version, stagingPath)
 		const buildPath = path.join(extractedPath, 'build')
 		const env = EnvExtractor.extractUniqueFromBuild(buildPath)
 		if (typeof env.REACT_APP_VERSION !== 'string') {

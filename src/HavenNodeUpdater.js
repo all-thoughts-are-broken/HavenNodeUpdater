@@ -7,9 +7,9 @@ import AdmZip from 'adm-zip'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 10 * 60_000
-const DEFAULT_RETRIES = 4
+const DEFAULT_RETRIES = 5
 const DEFAULT_RETRY_DELAY_MS = 1_000
-const MAX_RETRY_DELAY_MS = 15_000
+const MAX_RETRY_DELAY_MS = 20_000
 const RETRY_JITTER_MS = 250
 
 function sleep(milliseconds) {
@@ -21,6 +21,12 @@ function backoffDelay(baseDelayMs, attempt) {
 	return (
 		exponential + Math.floor(Math.random() * Math.min(exponential, RETRY_JITTER_MS))
 	)
+}
+
+function retryableError(message, options) {
+	const error = new Error(message, options)
+	error.retryable = true
+	return error
 }
 
 function isRetryableError(error) {
@@ -106,13 +112,17 @@ export class HavenNodeUpdater {
 	async fetchWithRetry(url, options = {}) {
 		const timeoutMs = options.timeoutMs ?? this.timeoutMs
 		const retries = options.retries ?? this.retries
+		const handle = options.handle ?? ((response) => response)
 		let lastError
 
 		for (let attempt = 0; attempt <= retries; attempt += 1) {
 			try {
 				const response = await fetch(url, {
 					signal: AbortSignal.timeout(timeoutMs),
-					headers: { accept: options.accept ?? '*/*' }
+					headers: {
+						accept: options.accept ?? '*/*',
+						...options.headers
+					}
 				})
 				if (!response.ok) {
 					const error = new Error(
@@ -131,7 +141,7 @@ export class HavenNodeUpdater {
 					}
 					throw error
 				}
-				return response
+				return await handle(response)
 			} catch (error) {
 				lastError = error
 				if (!isRetryableError(error) || attempt === retries) break
@@ -149,19 +159,32 @@ export class HavenNodeUpdater {
 	async fetchJson(endpoint, requiredFields = []) {
 		const url = this.buildUrl(endpoint)
 		try {
-			const response = await this.fetchWithRetry(url, {
-				accept: 'application/json'
-			})
-			const data = await response.json()
-			if (!data || typeof data !== 'object' || Array.isArray(data)) {
-				throw new Error('Response body is not a JSON object')
-			}
-			for (const field of requiredFields) {
-				if (!Object.hasOwn(data, field)) {
-					throw new Error(`Required field "${field}" not found in response`)
+			// Parse inside the retry loop: a truncated or HTML error body that still
+			// came back as 200 is a transient upstream failure, not a fatal one.
+			return await this.fetchWithRetry(url, {
+				accept: 'application/json',
+				handle: async (response) => {
+					let data
+					try {
+						data = await response.json()
+					} catch (error) {
+						throw retryableError('Response body is not valid JSON', {
+							cause: error
+						})
+					}
+					if (!data || typeof data !== 'object' || Array.isArray(data)) {
+						throw retryableError('Response body is not a JSON object')
+					}
+					for (const field of requiredFields) {
+						if (!Object.hasOwn(data, field)) {
+							throw retryableError(
+								`Required field "${field}" not found in response`
+							)
+						}
+					}
+					return data
 				}
-			}
-			return data
+			})
 		} catch (error) {
 			throw new Error(`Failed to fetch JSON from ${url}`, { cause: error })
 		}
@@ -214,7 +237,11 @@ export class HavenNodeUpdater {
 			try {
 				const response = await this.fetchWithRetry(url, {
 					timeoutMs: this.downloadTimeoutMs,
-					retries: 0
+					retries: 0,
+					// Ask for the raw bytes so content-length describes the body and a
+					// truncated download can be detected instead of failing later at
+					// decryption.
+					headers: { 'accept-encoding': 'identity' }
 				})
 				if (!response.body) throw new Error('Download response has no body')
 				await pipeline(
@@ -222,7 +249,26 @@ export class HavenNodeUpdater {
 					fs.createWriteStream(temporaryPath, { flags: 'wx' })
 				)
 				const stats = await fs.promises.stat(temporaryPath)
-				if (stats.size === 0) throw new Error('Downloaded hot patch is empty')
+				if (stats.size === 0)
+					throw retryableError('Downloaded hot patch is empty')
+				// The payload is AES-CBC ciphertext, so a complete body is always a
+				// multiple of the 16-byte block size. This CDN does not send
+				// content-length, so this is what catches a cut-off download.
+				if (stats.size % 16 !== 0) {
+					throw retryableError(
+						`Downloaded hot patch is ${stats.size} bytes, not a whole AES block multiple`
+					)
+				}
+				const expectedSize = Number(response.headers.get('content-length'))
+				if (
+					Number.isFinite(expectedSize) &&
+					expectedSize > 0 &&
+					stats.size !== expectedSize
+				) {
+					throw retryableError(
+						`Downloaded ${stats.size} of ${expectedSize} bytes`
+					)
+				}
 				await fs.promises.rename(temporaryPath, outputPath)
 				return
 			} catch (error) {
